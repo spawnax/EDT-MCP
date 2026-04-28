@@ -52,9 +52,11 @@ import com._1c.g5.v8.bm.integration.IBmPlatformGlobalEditingContext;
 import com._1c.g5.v8.derived.IDerivedDataManager;
 import com._1c.g5.v8.dt.core.platform.IBmModelManager;
 import com._1c.g5.v8.dt.core.platform.IConfigurationProvider;
+import com._1c.g5.v8.dt.core.platform.IExtensionProject;
 import com._1c.g5.v8.dt.core.platform.IExternalObjectProject;
 import com._1c.g5.v8.dt.core.platform.IDtProject;
 import com._1c.g5.v8.dt.core.platform.IDtProjectManager;
+import com._1c.g5.v8.dt.core.platform.IV8Project;
 import com._1c.g5.v8.dt.form.model.AbstractDataPath;
 import com._1c.g5.v8.dt.form.model.AbstractFormAttribute;
 import com._1c.g5.v8.dt.form.model.DataPath;
@@ -92,6 +94,7 @@ import com._1c.g5.v8.dt.metadata.mdclass.BasicFeature;
 import com._1c.g5.v8.dt.metadata.mdclass.BasicForm;
 import com._1c.g5.v8.dt.metadata.mdclass.Configuration;
 import com._1c.g5.v8.dt.metadata.mdclass.DataProcessor;
+import com._1c.g5.v8.dt.metadata.mdclass.DefinedType;
 import com._1c.g5.v8.dt.metadata.mdclass.Document;
 import com._1c.g5.v8.dt.metadata.mdclass.FormType;
 import com._1c.g5.v8.dt.metadata.mdclass.AdjustableBoolean;
@@ -216,6 +219,12 @@ public class EdtMetadataService {
         String fqn = request.kind().getFqnPrefix() + "." + request.name(); //$NON-NLS-1$
         LOG.debug("[%s] Target FQN: %s", opId, fqn); //$NON-NLS-1$
 
+        Map<String, TypeItem> preResolvedTypes = preResolveTypeStrings(
+                project,
+                collectTopLevelPropertyTypeStrings(request.properties()),
+                configuration);
+        final Map<String, TypeItem> capturedTypes = preResolvedTypes;
+
         executeWrite(project, transaction -> {
             LOG.debug("[%s] Transaction started for createMetadata", opId); //$NON-NLS-1$
             Configuration txConfiguration = transaction.toTransactionObject(configuration);
@@ -248,7 +257,8 @@ public class EdtMetadataService {
                     request.properties(),
                     transaction,
                     opId,
-                    fqn);
+                    fqn,
+                    capturedTypes);
             LOG.debug("[%s] Eager linked object into Configuration collections", opId); //$NON-NLS-1$
             LOG.debug("[%s] Transaction steps completed for %s", opId, fqn); //$NON-NLS-1$
             return null;
@@ -1736,10 +1746,9 @@ public class EdtMetadataService {
         executeRead(project, readTx -> {
             for (String typeString : typeStrings) {
                 TypeItem item = resolveTypeItem(typeString, readTx);
-                if (item == null && !isSimpleTypeQuery(typeString)) {
-                    throw new MetadataOperationException(
-                            MetadataOperationCode.INVALID_PROPERTY_VALUE,
-                            "Type not found in BM: " + typeString, false); //$NON-NLS-1$
+                if (item == null && !isSimpleTypeQuery(typeString) && isQualifiedTypeQuery(typeString)) {
+                    LOG.debug("preResolveTypeStrings: type=%s not found in read namespace, will resolve in write transaction", //$NON-NLS-1$
+                            typeString);
                 }
                 if (item != null) {
                     cacheResolvedTypeItem(preResolvedTypes, typeString, item);
@@ -2230,27 +2239,14 @@ public class EdtMetadataService {
                     "Cannot resolve project configuration", false); //$NON-NLS-1$
         }
 
+        Map<String, Object> effectiveChanges = expandUpdateMetadataChanges(request.changes());
+
         // Pre-resolve all TypeItems from changes (top-level set and children_ops)
-        Set<String> typeStrings = collectTypeStrings(request.changes());
-        Map<String, TypeItem> preResolvedTypes = new HashMap<>();
-        if (!typeStrings.isEmpty()) {
-            executeRead(project, readTx -> {
-                for (String typeString : typeStrings) {
-                    TypeItem item = resolveTypeItem(typeString, readTx);
-                    if (item == null && !isSimpleTypeQuery(typeString)) {
-                        throw new MetadataOperationException(
-                                MetadataOperationCode.INVALID_PROPERTY_VALUE,
-                                "Type not found in BM: " + typeString, false); //$NON-NLS-1$
-                    }
-                    if (item != null) {
-                        cacheResolvedTypeItem(preResolvedTypes, typeString, item);
-                    }
-                }
-                return null;
-            });
-        }
+        Set<String> typeStrings = collectTypeStrings(effectiveChanges);
+        Map<String, TypeItem> preResolvedTypes = preResolveTypeStrings(project, typeStrings);
         final Map<String, TypeItem> capturedTypes = preResolvedTypes;
 
+        boolean batchUpdate = isBatchUpdateChanges(effectiveChanges);
         String targetFqn = executeWrite(project, transaction -> {
             Configuration txConfiguration = transaction.toTransactionObject(configuration);
             if (txConfiguration == null) {
@@ -2258,21 +2254,32 @@ public class EdtMetadataService {
                         MetadataOperationCode.EDT_TRANSACTION_FAILED,
                         "Cannot access configuration in BM transaction", false); //$NON-NLS-1$
             }
+            if (batchUpdate) {
+                applyBatchTargetOperations(txConfiguration, effectiveChanges, transaction, capturedTypes, opId);
+                return request.targetFqn();
+            }
             MdObject target = resolveByFqn(txConfiguration, request.targetFqn());
             if (target == null) {
                 throw new MetadataOperationException(
                         MetadataOperationCode.METADATA_NOT_FOUND,
                         "Metadata object not found: " + request.targetFqn(), false); //$NON-NLS-1$
             }
-            applyObjectChanges(txConfiguration, target, request.changes(), request.targetFqn(),
+            applyObjectChanges(txConfiguration, target, effectiveChanges, request.targetFqn(),
                     transaction, capturedTypes);
             ensureUuidsRecursively(target, opId, request.targetFqn());
             return request.targetFqn();
         });
 
-        String topLevelFqn = extractTopLevelFqn(targetFqn);
-        forceExportTopLevelObject(project, topLevelFqn, opId);
-        verifyObjectPersisted(project, targetFqn, opId);
+        if (batchUpdate) {
+            for (String topLevelFqn : collectBatchTopLevelFqns(effectiveChanges)) {
+                forceExportTopLevelObject(project, topLevelFqn, opId);
+                verifyObjectPersisted(project, topLevelFqn, opId);
+            }
+        } else {
+            String topLevelFqn = extractTopLevelFqn(targetFqn);
+            forceExportTopLevelObject(project, topLevelFqn, opId);
+            verifyObjectPersisted(project, targetFqn, opId);
+        }
         refreshProjectSafely(project);
         LOG.info("[%s] updateMetadata SUCCESS in %s target=%s", opId, // $NON-NLS-1$
                 LogSanitizer.formatDuration(System.currentTimeMillis() - startedAt),
@@ -3793,6 +3800,9 @@ public class EdtMetadataService {
     private MdObject findTopLevel(Configuration configuration, String type, String name) {
         String normalized = normalizeToken(type);
         List<? extends MdObject> topLevel = switch (normalized) {
+            case "exchangeplan", "exchangeplans" -> configuration.getExchangePlans(); //$NON-NLS-1$ //$NON-NLS-2$
+            case "businessprocess", "businessprocesses" -> configuration.getBusinessProcesses(); //$NON-NLS-1$ //$NON-NLS-2$
+            case "task", "tasks" -> configuration.getTasks(); //$NON-NLS-1$ //$NON-NLS-2$
             case "catalog", "справочник" -> configuration.getCatalogs(); //$NON-NLS-1$ //$NON-NLS-2$
             case "document", "документ" -> configuration.getDocuments(); //$NON-NLS-1$ //$NON-NLS-2$
             case "informationregister", "регистрсведений" -> configuration.getInformationRegisters(); //$NON-NLS-1$ //$NON-NLS-2$
@@ -3802,6 +3812,7 @@ public class EdtMetadataService {
             case "report", "отчет", "отчёт" -> configuration.getReports(); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             case "dataprocessor", "обработка" -> configuration.getDataProcessors(); //$NON-NLS-1$ //$NON-NLS-2$
             case "constant", "константа" -> configuration.getConstants(); //$NON-NLS-1$ //$NON-NLS-2$
+            case "definedtype", "definedtypes", "определяемыйтип" -> configuration.getDefinedTypes(); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             case "subsystem", "subsystems", "подсистема" -> configuration.getSubsystems(); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             default -> Collections.emptyList();
         };
@@ -4046,17 +4057,48 @@ public class EdtMetadataService {
             AddMetadataChildRequest request
     ) {
         Set<String> typeStrings = collectChildTypeStrings(request);
-        if (typeStrings.isEmpty()) {
+        return preResolveTypeStrings(project, typeStrings);
+    }
+
+    private Map<String, TypeItem> preResolveTypeStrings(IProject project, Set<String> typeStrings) {
+        return preResolveTypeStrings(project, typeStrings, null);
+    }
+
+    private Map<String, TypeItem> preResolveTypeStrings(
+            IProject project,
+            Set<String> typeStrings,
+            Configuration configuration
+    ) {
+        if (typeStrings == null || typeStrings.isEmpty()) {
             return Map.of();
         }
         Map<String, TypeItem> preResolvedTypes = new HashMap<>();
+        IProject baseProject = resolveBaseProjectForExtensionProject(project);
+        Configuration baseConfiguration = resolveConfigurationOrNull(baseProject);
         executeRead(project, readTx -> {
+            Configuration txConfiguration = null;
+            if (configuration != null) {
+                try {
+                    txConfiguration = readTx.toTransactionObject(configuration);
+                } catch (RuntimeException e) {
+                    LOG.debug("preResolveTypeStrings: cannot map configuration for type pre-resolve: %s", //$NON-NLS-1$
+                            e.getMessage());
+                }
+            }
             for (String typeString : typeStrings) {
                 TypeItem item = resolveTypeItem(typeString, readTx);
-                if (item == null && !isSimpleTypeQuery(typeString)) {
-                    throw new MetadataOperationException(
-                            MetadataOperationCode.INVALID_PROPERTY_VALUE,
-                            "Type not found in BM: " + typeString, false); //$NON-NLS-1$
+                if (item == null && txConfiguration != null && isQualifiedTypeQuery(typeString)) {
+                    item = resolveTypeItemFromMetadataObject(txConfiguration, typeString);
+                }
+                if (item == null && txConfiguration != null && isGenericReferenceTypeQuery(typeString)) {
+                    item = resolveTypeItemFromConfigurationTypeProvider(txConfiguration, typeString);
+                }
+                if (item == null && txConfiguration != null && isGenericReferenceTypeQuery(typeString)) {
+                    item = resolveTypeItemFromConfigurationTypeDescriptions(txConfiguration, typeString);
+                }
+                if (item == null && !isSimpleTypeQuery(typeString) && isQualifiedTypeQuery(typeString)) {
+                    LOG.debug("preResolveTypeStrings: type=%s not found in read namespace, will resolve in write transaction", //$NON-NLS-1$
+                            typeString);
                 }
                 if (item != null) {
                     cacheResolvedTypeItem(preResolvedTypes, typeString, item);
@@ -4064,7 +4106,84 @@ public class EdtMetadataService {
             }
             return null;
         });
+        preResolveTypeStringsFromBaseProject(baseProject, baseConfiguration, typeStrings, preResolvedTypes);
         return preResolvedTypes;
+    }
+
+    private void preResolveTypeStringsFromBaseProject(
+            IProject baseProject,
+            Configuration baseConfiguration,
+            Set<String> typeStrings,
+            Map<String, TypeItem> preResolvedTypes
+    ) {
+        if (baseProject == null || baseConfiguration == null || typeStrings == null || typeStrings.isEmpty()) {
+            return;
+        }
+        Set<String> unresolved = new LinkedHashSet<>();
+        for (String typeString : typeStrings) {
+            if (lookupPreResolvedTypeItem(preResolvedTypes, typeString) == null
+                    && shouldResolveTypeFromBaseProject(typeString)) {
+                unresolved.add(typeString);
+            }
+        }
+        if (unresolved.isEmpty()) {
+            return;
+        }
+
+        try {
+            executeRead(baseProject, readTx -> {
+                Configuration txBaseConfiguration = null;
+                try {
+                    txBaseConfiguration = readTx.toTransactionObject(baseConfiguration);
+                } catch (RuntimeException e) {
+                    LOG.debug("preResolveTypeStringsFromBaseProject: cannot map base configuration: %s", //$NON-NLS-1$
+                            e.getMessage());
+                }
+                for (String typeString : unresolved) {
+                    TypeItem item = resolveTypeItem(typeString, readTx);
+                    if (item == null && txBaseConfiguration != null && isQualifiedTypeQuery(typeString)) {
+                        item = resolveTypeItemFromMetadataObject(txBaseConfiguration, typeString);
+                    }
+                    if (item == null && txBaseConfiguration != null
+                            && (isQualifiedTypeQuery(typeString) || isGenericReferenceTypeQuery(typeString))) {
+                        item = resolveTypeItemFromConfigurationTypeProvider(txBaseConfiguration, typeString);
+                    }
+                    if (item == null && txBaseConfiguration != null
+                            && (isQualifiedTypeQuery(typeString) || isGenericReferenceTypeQuery(typeString))) {
+                        item = resolveTypeItemFromConfigurationTypeDescriptions(txBaseConfiguration, typeString);
+                    }
+                    if (item != null) {
+                        cacheResolvedTypeItem(preResolvedTypes, typeString, item);
+                        LOG.debug("preResolveTypeStringsFromBaseProject: type=%s resolved from base project=%s", //$NON-NLS-1$
+                                typeString,
+                                baseProject.getName());
+                    } else {
+                        LOG.debug("preResolveTypeStringsFromBaseProject: type=%s not found in base project=%s", //$NON-NLS-1$
+                                typeString,
+                                baseProject.getName());
+                    }
+                }
+                return null;
+            });
+        } catch (RuntimeException e) {
+            LOG.debug("preResolveTypeStringsFromBaseProject: base project=%s lookup failed: %s", //$NON-NLS-1$
+                    baseProject.getName(),
+                    e.getMessage());
+        }
+    }
+
+    private boolean shouldResolveTypeFromBaseProject(String typeString) {
+        return typeString != null
+                && !typeString.isBlank()
+                && !isSimpleTypeQuery(typeString)
+                && (isQualifiedTypeQuery(typeString) || isGenericReferenceTypeQuery(typeString));
+    }
+
+    private Set<String> collectTopLevelPropertyTypeStrings(Map<String, Object> properties) {
+        if (properties == null || properties.isEmpty()) {
+            return Set.of();
+        }
+        return collectTypeStrings(Map.of("set", properties)); //$NON-NLS-1$
     }
 
     @SuppressWarnings("unchecked")
@@ -4072,10 +4191,7 @@ public class EdtMetadataService {
         Set<String> typeStrings = new LinkedHashSet<>();
         Map<String, Object> properties = request.properties();
         if (properties != null && !properties.isEmpty()) {
-            String directType = normalizeTypeLookupQuery(getMapValueIgnoreCase(properties, "type")); //$NON-NLS-1$
-            if (directType != null && !directType.isBlank()) {
-                typeStrings.add(directType);
-            }
+            addNormalizedTypeQueries(typeStrings, getMapValueIgnoreCase(properties, "type")); //$NON-NLS-1$
             Object rawChildren = getMapValueIgnoreCase(properties, "children"); //$NON-NLS-1$
             if (rawChildren == null && request.childKind() == MetadataChildKind.ATTRIBUTE) {
                 rawChildren = getMapValueIgnoreCase(properties, "attributes"); //$NON-NLS-1$
@@ -4083,10 +4199,9 @@ public class EdtMetadataService {
             if (rawChildren instanceof List<?> entries) {
                 for (Object entry : entries) {
                     if (entry instanceof Map<?, ?> entryMap) {
-                        String entryType = normalizeTypeLookupQuery(getMapValueIgnoreCase((Map<String, Object>) entryMap, "type")); //$NON-NLS-1$
-                        if (entryType != null && !entryType.isBlank()) {
-                            typeStrings.add(entryType);
-                        }
+                        addNormalizedTypeQueries(
+                                typeStrings,
+                                getMapValueIgnoreCase((Map<String, Object>) entryMap, "type")); //$NON-NLS-1$
                     }
                 }
             }
@@ -4582,6 +4697,234 @@ public class EdtMetadataService {
         }
     }
 
+    private Map<String, Object> expandUpdateMetadataChanges(Map<String, Object> changes) {
+        Map<String, Object> result = new LinkedHashMap<>(asMap(changes));
+        String csvPath = firstNonBlank(
+                asString(getMapValueIgnoreCase(result, "csv_replacements_path")), //$NON-NLS-1$
+                asString(getMapValueIgnoreCase(result, "replacements_csv_path")), //$NON-NLS-1$
+                asString(getMapValueIgnoreCase(result, "csvPath")), //$NON-NLS-1$
+                asString(getMapValueIgnoreCase(result, "replacementsCsvPath"))); //$NON-NLS-1$
+        if (csvPath == null) {
+            return result;
+        }
+
+        List<Map<String, Object>> expandedTargetOps = new ArrayList<>(asListOfMaps(result.get("target_ops"))); //$NON-NLS-1$
+        expandedTargetOps.addAll(buildTargetOpsFromReplacementCsv(
+                csvPath,
+                collectStringValues(getMapValueIgnoreCase(result, "skip_replacements")))); //$NON-NLS-1$
+        result.put("target_ops", expandedTargetOps); //$NON-NLS-1$
+        return result;
+    }
+
+    private List<Map<String, Object>> buildTargetOpsFromReplacementCsv(String csvPath, Set<String> skippedTypes) {
+        Path path = Path.of(csvPath);
+        if (!Files.isRegularFile(path)) {
+            throw new MetadataOperationException(
+                    MetadataOperationCode.INVALID_METADATA_CHANGE,
+                    "Replacement CSV file not found: " + csvPath, false); //$NON-NLS-1$
+        }
+
+        Map<String, List<Map<String, Object>>> childOpsByOwner = new LinkedHashMap<>();
+        int rowNumber = 1;
+        for (Map<String, String> row : readCsvRecords(path)) {
+            rowNumber++;
+            String childFqn = firstNonBlank(row.get("Fqn"), row.get("ChildFqn"), row.get("child_fqn")); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            String ownerFqn = firstNonBlank(row.get("OwnerFqn"), row.get("owner_fqn")); //$NON-NLS-1$ //$NON-NLS-2$
+            String replacementType = firstNonBlank(
+                    row.get("CuratedReplacementDefinedType"), //$NON-NLS-1$
+                    row.get("ReplacementDefinedType"), //$NON-NLS-1$
+                    row.get("DefinedType")); //$NON-NLS-1$
+            if (childFqn == null || ownerFqn == null || replacementType == null) {
+                throw new MetadataOperationException(
+                        MetadataOperationCode.INVALID_METADATA_CHANGE,
+                        "Replacement CSV row " + rowNumber + " must contain Fqn, OwnerFqn and replacement type", false); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+            if (containsIgnoreCase(skippedTypes, replacementType)) {
+                continue;
+            }
+            Map<String, Object> set = new LinkedHashMap<>();
+            set.put("type", replacementType); //$NON-NLS-1$
+
+            Map<String, Object> childOp = new LinkedHashMap<>();
+            childOp.put("op", "update"); //$NON-NLS-1$ //$NON-NLS-2$
+            childOp.put("child_fqn", childFqn); //$NON-NLS-1$
+            childOp.put("set", set); //$NON-NLS-1$
+            childOpsByOwner.computeIfAbsent(ownerFqn, key -> new ArrayList<>()).add(childOp);
+        }
+
+        List<Map<String, Object>> targetOps = new ArrayList<>(childOpsByOwner.size());
+        for (Map.Entry<String, List<Map<String, Object>>> entry : childOpsByOwner.entrySet()) {
+            Map<String, Object> changes = new LinkedHashMap<>();
+            changes.put("children_ops", entry.getValue()); //$NON-NLS-1$
+
+            Map<String, Object> targetOp = new LinkedHashMap<>();
+            targetOp.put("target_fqn", entry.getKey()); //$NON-NLS-1$
+            targetOp.put("changes", changes); //$NON-NLS-1$
+            targetOps.add(targetOp);
+        }
+        if (targetOps.isEmpty()) {
+            throw new MetadataOperationException(
+                    MetadataOperationCode.INVALID_METADATA_CHANGE,
+                    "Replacement CSV did not produce any target operations: " + csvPath, false); //$NON-NLS-1$
+        }
+        return targetOps;
+    }
+
+    private List<Map<String, String>> readCsvRecords(Path path) {
+        try {
+            List<String> lines = Files.readAllLines(path, StandardCharsets.UTF_8);
+            if (lines.isEmpty()) {
+                return List.of();
+            }
+            List<String> headers = parseCsvLine(stripBom(lines.get(0)));
+            List<Map<String, String>> rows = new ArrayList<>();
+            for (int i = 1; i < lines.size(); i++) {
+                String line = lines.get(i);
+                if (line == null || line.isBlank()) {
+                    continue;
+                }
+                List<String> values = parseCsvLine(line);
+                Map<String, String> row = new LinkedHashMap<>();
+                for (int h = 0; h < headers.size(); h++) {
+                    String header = headers.get(h);
+                    if (header == null || header.isBlank()) {
+                        continue;
+                    }
+                    row.put(header, h < values.size() ? values.get(h) : ""); //$NON-NLS-1$
+                }
+                rows.add(row);
+            }
+            return rows;
+        } catch (IOException e) {
+            throw new MetadataOperationException(
+                    MetadataOperationCode.EDT_SERVICE_UNAVAILABLE,
+                    "Cannot read replacement CSV file: " + path, false, e); //$NON-NLS-1$
+        }
+    }
+
+    private List<String> parseCsvLine(String line) {
+        List<String> values = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        boolean inQuotes = false;
+        for (int i = 0; i < line.length(); i++) {
+            char ch = line.charAt(i);
+            if (ch == '"') {
+                if (inQuotes && i + 1 < line.length() && line.charAt(i + 1) == '"') {
+                    current.append('"');
+                    i++;
+                } else {
+                    inQuotes = !inQuotes;
+                }
+            } else if (ch == ',' && !inQuotes) {
+                values.add(current.toString());
+                current.setLength(0);
+            } else {
+                current.append(ch);
+            }
+        }
+        values.add(current.toString());
+        return values;
+    }
+
+    private String stripBom(String value) {
+        if (value != null && !value.isEmpty() && value.charAt(0) == '\ufeff') {
+            return value.substring(1);
+        }
+        return value;
+    }
+
+    private Set<String> collectStringValues(Object value) {
+        Set<String> result = new LinkedHashSet<>();
+        if (value instanceof List<?> list) {
+            for (Object item : list) {
+                String stringValue = asString(item);
+                if (stringValue != null) {
+                    result.add(stringValue);
+                }
+            }
+            return result;
+        }
+        String stringValue = asString(value);
+        if (stringValue != null) {
+            result.add(stringValue);
+        }
+        return result;
+    }
+
+    private boolean containsIgnoreCase(Collection<String> values, String lookup) {
+        if (values == null || values.isEmpty() || lookup == null) {
+            return false;
+        }
+        for (String value : values) {
+            if (value != null && value.equalsIgnoreCase(lookup)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isBatchUpdateChanges(Map<String, Object> changes) {
+        return changes != null && !asListOfMaps(changes.get("target_ops")).isEmpty(); //$NON-NLS-1$
+    }
+
+    private void applyBatchTargetOperations(
+            Configuration configuration,
+            Map<String, Object> changes,
+            IBmPlatformTransaction transaction,
+            Map<String, TypeItem> preResolvedTypes,
+            String opId
+    ) {
+        List<Map<String, Object>> targetOps = asListOfMaps(changes.get("target_ops")); //$NON-NLS-1$
+        if (targetOps.isEmpty()) {
+            throw new MetadataOperationException(
+                    MetadataOperationCode.INVALID_METADATA_CHANGE,
+                    "changes.target_ops must contain at least one operation", false); //$NON-NLS-1$
+        }
+        for (Map<String, Object> targetOp : targetOps) {
+            String targetFqn = asString(getMapValueIgnoreCase(targetOp, "target_fqn")); //$NON-NLS-1$
+            if (targetFqn == null || targetFqn.isBlank()) {
+                throw new MetadataOperationException(
+                        MetadataOperationCode.INVALID_METADATA_CHANGE,
+                        "target_ops item must contain target_fqn", false); //$NON-NLS-1$
+            }
+            MdObject target = resolveByFqn(configuration, targetFqn);
+            if (target == null) {
+                throw new MetadataOperationException(
+                        MetadataOperationCode.METADATA_NOT_FOUND,
+                        "Metadata object not found: " + targetFqn, false); //$NON-NLS-1$
+            }
+            Map<String, Object> nestedChanges = asMap(getMapValueIgnoreCase(targetOp, "changes")); //$NON-NLS-1$
+            if (nestedChanges.isEmpty()) {
+                nestedChanges = new HashMap<>();
+                Object set = getMapValueIgnoreCase(targetOp, "set"); //$NON-NLS-1$
+                Object unset = getMapValueIgnoreCase(targetOp, "unset"); //$NON-NLS-1$
+                Object childOps = getMapValueIgnoreCase(targetOp, "children_ops"); //$NON-NLS-1$
+                if (set != null) {
+                    nestedChanges.put("set", set); //$NON-NLS-1$
+                }
+                if (unset != null) {
+                    nestedChanges.put("unset", unset); //$NON-NLS-1$
+                }
+                if (childOps != null) {
+                    nestedChanges.put("children_ops", childOps); //$NON-NLS-1$
+                }
+            }
+            applyObjectChanges(configuration, target, nestedChanges, targetFqn, transaction, preResolvedTypes);
+            ensureUuidsRecursively(target, opId, targetFqn);
+        }
+    }
+
+    private Set<String> collectBatchTopLevelFqns(Map<String, Object> changes) {
+        Set<String> result = new LinkedHashSet<>();
+        for (Map<String, Object> targetOp : asListOfMaps(changes.get("target_ops"))) { //$NON-NLS-1$
+            String targetFqn = asString(getMapValueIgnoreCase(targetOp, "target_fqn")); //$NON-NLS-1$
+            if (targetFqn != null && !targetFqn.isBlank()) {
+                result.add(extractTopLevelFqn(targetFqn));
+            }
+        }
+        return result;
+    }
+
     @SuppressWarnings("unchecked")
     private List<Map<String, Object>> buildChildOpsFromContainmentSet(
             Configuration configuration,
@@ -4711,16 +5054,8 @@ public class EdtMetadataService {
         // Special case: "type" on BasicFeature is a containment reference (TypeDescription),
         // which cannot be set via the generic applyReferenceValue path.
         // Instead, use dedicated TypeItem resolution from BM.
-        if ("type".equalsIgnoreCase(fieldName) && target instanceof BasicFeature feature) { //$NON-NLS-1$
-            TypeSpec typeSpec = normalizeTypeSpec(value);
-            String typeString = typeSpec.typeQuery();
-            TypeItem typeItem = resolveTypeItemForFeature(feature, configuration, typeString, preResolvedTypes);
-            if (typeItem == null) {
-                throw new MetadataOperationException(
-                        MetadataOperationCode.INVALID_PROPERTY_VALUE,
-                        "Type not found in BM/type provider for field 'type': " + typeString, false); //$NON-NLS-1$
-            }
-            setAttributeType(feature, typeItem, typeSpec, transaction);
+        if ("type".equalsIgnoreCase(fieldName) && supportsTypeDescriptionUpdate(target)) { //$NON-NLS-1$
+            setTypeDescriptionValue(target, configuration, value, transaction, preResolvedTypes);
             return;
         }
         String resolvedFieldName = normalizeMetadataFieldAlias(fieldName);
@@ -4759,6 +5094,215 @@ public class EdtMetadataService {
      * <p>The TypeItem must have been resolved in a read transaction before entering
      * the write transaction, then converted via {@code transaction.toTransactionObject()}.</p>
      */
+    private boolean supportsTypeDescriptionUpdate(EObject target) {
+        if (target == null) {
+            return false;
+        }
+        if (target instanceof BasicFeature) {
+            return true;
+        }
+        EStructuralFeature typeFeature = resolveStructuralFeatureIgnoreCase(target, "type"); //$NON-NLS-1$
+        if (typeFeature instanceof EReference reference && reference.isContainment()) {
+            return true;
+        }
+        EStructuralFeature typeDescriptionFeature = resolveStructuralFeatureIgnoreCase(target, "typeDescription"); //$NON-NLS-1$
+        return typeDescriptionFeature instanceof EReference reference && reference.isContainment();
+    }
+
+    private void setTypeDescriptionValue(
+            EObject target,
+            Configuration configuration,
+            Object value,
+            IBmPlatformTransaction transaction,
+            Map<String, TypeItem> preResolvedTypes
+    ) {
+        List<TypeSpec> typeSpecs = normalizeTypeSpecs(value);
+        TypeDescription typeDesc = McoreFactory.eINSTANCE.createTypeDescription();
+        TypeDescription existingType = extractTypeDescriptionFromEObject(target);
+
+        for (TypeSpec typeSpec : typeSpecs) {
+            TypeItem txTypeItem = resolveTypeItemForTypeDescription(
+                    target,
+                    configuration,
+                    typeSpec,
+                    transaction,
+                    preResolvedTypes);
+            if (txTypeItem == null) {
+                throw new MetadataOperationException(
+                        MetadataOperationCode.INVALID_PROPERTY_VALUE,
+                        "Type value cannot be resolved in transaction namespace: " //$NON-NLS-1$
+                                + (typeSpec == null ? null : typeSpec.typeQuery()),
+                        false);
+            }
+            typeDesc.getTypes().add(txTypeItem);
+            applyTypeQualifiers(typeDesc, existingType, txTypeItem, typeSpec);
+        }
+
+        setTypeDescriptionOnEObject(target, typeDesc);
+    }
+
+    private TypeItem resolveTypeItemForTypeDescription(
+            EObject target,
+            Configuration configuration,
+            TypeSpec typeSpec,
+            IBmPlatformTransaction transaction,
+            Map<String, TypeItem> preResolvedTypes
+    ) {
+        String typeQuery = typeSpec == null ? null : typeSpec.typeQuery();
+        List<TypeItem> candidates = new ArrayList<>();
+        if (target instanceof BasicFeature feature) {
+            addTypeCandidate(candidates, resolveTypeItemForFeature(feature, configuration, typeQuery, preResolvedTypes));
+        }
+        if (configuration != null && isGenericReferenceTypeQuery(typeQuery)) {
+            addTypeCandidate(candidates, resolveTypeItemFromConfigurationTypeDescriptions(configuration, typeQuery));
+        }
+        TypeItem fromTypeProvider = resolveTypeItemFromTypeProvider(target, configuration, typeQuery);
+        if (fromTypeProvider != null) {
+            cacheResolvedTypeItem(preResolvedTypes, typeQuery, fromTypeProvider);
+            addTypeCandidate(candidates, fromTypeProvider);
+        }
+        if (configuration != null && isQualifiedTypeQuery(typeQuery)) {
+            TypeItem fromMetadataObject = resolveTypeItemFromMetadataObject(configuration, typeQuery);
+            if (fromMetadataObject != null) {
+                cacheResolvedTypeItem(preResolvedTypes, typeQuery, fromMetadataObject);
+                addTypeCandidate(candidates, fromMetadataObject);
+            }
+        }
+        if (configuration != null && (isQualifiedTypeQuery(typeQuery) || isGenericReferenceTypeQuery(typeQuery))) {
+            TypeItem fromConfigurationProvider = resolveTypeItemFromConfigurationTypeProvider(configuration, typeQuery);
+            if (fromConfigurationProvider != null) {
+                cacheResolvedTypeItem(preResolvedTypes, typeQuery, fromConfigurationProvider);
+                addTypeCandidate(candidates, fromConfigurationProvider);
+            }
+        }
+        addTypeCandidate(candidates, lookupPreResolvedTypeItem(preResolvedTypes, typeQuery));
+        if (configuration != null) {
+            addTypeCandidate(candidates, resolveTypeItemFromConfigurationTypeDescriptions(configuration, typeQuery));
+        }
+        if (configuration != null && isSimpleTypeQuery(typeQuery)) {
+            TypeItem simple = resolveSimpleTypeItemFromConfiguration(configuration, typeQuery);
+            if (simple != null) {
+                cacheResolvedTypeItem(preResolvedTypes, typeQuery, simple);
+                addTypeCandidate(candidates, simple);
+            }
+        }
+
+        for (TypeItem candidate : candidates) {
+            TypeItem txTypeItem = resolveTransactionTypeItemCandidate(
+                    transaction,
+                    target,
+                    configuration,
+                    typeSpec,
+                    candidate);
+            if (txTypeItem != null) {
+                return txTypeItem;
+            }
+        }
+        return null;
+    }
+
+    private void addTypeCandidate(List<TypeItem> candidates, TypeItem candidate) {
+        if (candidates == null || candidate == null) {
+            return;
+        }
+        if (!candidates.contains(candidate)) {
+            candidates.add(candidate);
+        }
+    }
+
+    private TypeItem resolveTransactionTypeItemCandidate(
+            IBmPlatformTransaction transaction,
+            EObject target,
+            Configuration configuration,
+            TypeSpec typeSpec,
+            TypeItem candidate
+    ) {
+        String typeQuery = typeSpec == null ? null : typeSpec.typeQuery();
+
+        TypeItem txTypeItem = toTransactionTypeItem(transaction, candidate, typeSpec, target, "setTypeDescriptionValue"); //$NON-NLS-1$
+        if (txTypeItem == null) {
+            txTypeItem = resolveTypeItemInCurrentNamespace(transaction, target, typeSpec, candidate);
+        }
+        if (txTypeItem == null) {
+            txTypeItem = resolveTypeItemInCandidateNamespace(transaction, candidate, typeSpec);
+        }
+        if (txTypeItem == null) {
+            txTypeItem = resolveExternalTypeItemCandidate(transaction, candidate, typeSpec);
+        }
+        if (txTypeItem == null && configuration != null && isSimpleTypeSpec(typeSpec, candidate)) {
+            TypeItem simple = resolveSimpleTypeItemFromConfiguration(configuration, typeQuery);
+            txTypeItem = toTransactionTypeItem(transaction, simple, typeSpec, target, "setTypeDescriptionValue.simple"); //$NON-NLS-1$
+            if (txTypeItem == null) {
+                txTypeItem = simple;
+            }
+        }
+        return txTypeItem;
+    }
+
+    private TypeItem toTransactionTypeItem(
+            IBmPlatformTransaction transaction,
+            TypeItem typeItem,
+            TypeSpec typeSpec,
+            EObject context,
+            String operation
+    ) {
+        if (typeItem == null) {
+            return null;
+        }
+        try {
+            return transaction.toTransactionObject(typeItem);
+        } catch (RuntimeException e) {
+            LOG.debug("%s: toTransactionObject failed for type=%s context=%s: %s", //$NON-NLS-1$
+                    operation,
+                    typeSpec == null ? null : typeSpec.typeQuery(),
+                    context == null ? null : context.eClass().getName(),
+                    e.getMessage());
+            return null;
+        }
+    }
+
+    private void applyTypeQualifiers(
+            TypeDescription typeDesc,
+            TypeDescription existingType,
+            TypeItem resolvedTypeItem,
+            TypeSpec typeSpec
+    ) {
+        String typeName = resolveTypeNameForQualifiers(resolvedTypeItem, typeSpec);
+        if (isNumberType(typeName)) {
+            NumberQualifiers nq = McoreFactory.eINSTANCE.createNumberQualifiers();
+            Integer precision = typeSpec == null ? null : typeSpec.numberPrecision();
+            Integer scale = typeSpec == null ? null : typeSpec.numberScale();
+            Boolean nonNegative = typeSpec == null ? null : typeSpec.numberNonNegative();
+            NumberQualifiers existing = existingType == null ? null : existingType.getNumberQualifiers();
+            nq.setPrecision(firstPositive(precision, existing == null ? null : existing.getPrecision(), 15));
+            nq.setScale(firstNonNegative(scale, existing == null ? null : existing.getScale(), 2));
+            nq.setNonNegative(nonNegative != null
+                    ? nonNegative.booleanValue()
+                    : (existing != null && existing.isNonNegative()));
+            typeDesc.setNumberQualifiers(nq);
+        } else if (isStringType(typeName)) {
+            StringQualifiers sq = McoreFactory.eINSTANCE.createStringQualifiers();
+            Integer length = typeSpec == null ? null : typeSpec.stringLength();
+            Boolean fixed = typeSpec == null ? null : typeSpec.stringFixed();
+            StringQualifiers existing = existingType == null ? null : existingType.getStringQualifiers();
+            sq.setLength(resolveStringLength(length, existing, 150));
+            sq.setFixed(fixed != null
+                    ? fixed.booleanValue()
+                    : (existing != null && existing.isFixed()));
+            typeDesc.setStringQualifiers(sq);
+        } else if (isDateType(typeName)) {
+            DateQualifiers dq = McoreFactory.eINSTANCE.createDateQualifiers();
+            DateFractions fractions = typeSpec == null ? null : typeSpec.dateFractions();
+            DateQualifiers existing = existingType == null ? null : existingType.getDateQualifiers();
+            dq.setDateFractions(fractions != null
+                    ? fractions
+                    : (existing != null && existing.getDateFractions() != null
+                            ? existing.getDateFractions()
+                            : DateFractions.DATE_TIME));
+            typeDesc.setDateQualifiers(dq);
+        }
+    }
+
     private void setAttributeType(
             BasicFeature feature,
             TypeItem preResolvedTypeItem,
@@ -5015,6 +5559,11 @@ public class EdtMetadataService {
             }
         }
 
+        TypeItem fromObjectTree = resolveTypeItemFromObjectTree(EcoreUtil.getRootContainer(contextObject), queries);
+        if (fromObjectTree != null) {
+            return fromObjectTree;
+        }
+
         // Final fallback: if platform transaction is also namespace-bound transaction,
         // search all visible types from this transaction view.
         if (transaction instanceof IBmTransaction plainTx) {
@@ -5176,25 +5725,29 @@ public class EdtMetadataService {
     }
 
     private TypeItem resolveTypeItemFromTypeProvider(BasicFeature feature, EObject context, String typeQuery) {
-        if (feature == null || typeQuery == null || typeQuery.isBlank()) {
+        return resolveTypeItemFromTypeProvider((EObject) feature, context, typeQuery);
+    }
+
+    private TypeItem resolveTypeItemFromTypeProvider(EObject owner, EObject context, String typeQuery) {
+        if (owner == null || typeQuery == null || typeQuery.isBlank()) {
             return null;
         }
-        EReference typeReference = resolveTypeReference(feature);
+        EReference typeReference = resolveTypeReference(owner);
         if (typeReference == null) {
             return null;
         }
         Set<String> queries = expandTypeQueries(typeQuery);
         try {
             TypeDescriptionInfoWithTypeInfo info = TypeProviderService.INSTANCE
-                    .getTypeDescriptionInfoWithTypeInfo(feature, typeReference, null);
+                    .getTypeDescriptionInfoWithTypeInfo(owner, typeReference, null);
             TypeItem direct = findTypeItemInTypeInfo(info, queries);
             if (direct != null) {
                 return direct;
             }
         } catch (RuntimeException e) {
-            LOG.debug("TypeProviderService resolve failed for type=%s feature=%s: %s", //$NON-NLS-1$
+            LOG.debug("TypeProviderService resolve failed for type=%s owner=%s: %s", //$NON-NLS-1$
                     typeQuery,
-                    feature.eClass().getName(),
+                    owner.eClass().getName(),
                     e.getMessage());
         }
         if (context == null) {
@@ -5202,20 +5755,20 @@ public class EdtMetadataService {
         }
         try {
             TypeDescriptionInfoWithTypeInfo contextualInfo = TypeProviderService.INSTANCE
-                    .getTypeDescriptionInfoWithTypeInfo(feature, context, typeReference, null);
+                    .getTypeDescriptionInfoWithTypeInfo(owner, context, typeReference, null);
             TypeItem contextual = findTypeItemInTypeInfo(contextualInfo, queries);
             if (contextual != null) {
                 return contextual;
             }
-            LOG.debug("TypeProviderService returned no matching types for type=%s feature=%s context=%s", //$NON-NLS-1$
+            LOG.debug("TypeProviderService returned no matching types for type=%s owner=%s context=%s", //$NON-NLS-1$
                     typeQuery,
-                    feature.eClass().getName(),
+                    owner.eClass().getName(),
                     context.eClass().getName());
             return null;
         } catch (RuntimeException e) {
-            LOG.debug("TypeProviderService contextual resolve failed for type=%s feature=%s context=%s: %s", //$NON-NLS-1$
+            LOG.debug("TypeProviderService contextual resolve failed for type=%s owner=%s context=%s: %s", //$NON-NLS-1$
                     typeQuery,
-                    feature.eClass().getName(),
+                    owner.eClass().getName(),
                     context.eClass().getName(),
                     e.getMessage());
             return null;
@@ -5341,14 +5894,18 @@ public class EdtMetadataService {
     }
 
     private EReference resolveTypeReference(BasicFeature feature) {
-        if (feature == null) {
+        return resolveTypeReference((EObject) feature);
+    }
+
+    private EReference resolveTypeReference(EObject owner) {
+        if (owner == null) {
             return null;
         }
-        EStructuralFeature resolved = resolveFeatureIgnoreCase(feature, "type"); //$NON-NLS-1$
+        EStructuralFeature resolved = resolveStructuralFeatureIgnoreCase(owner, "type"); //$NON-NLS-1$
         if (resolved instanceof EReference reference) {
             return reference;
         }
-        return MdClassPackage.eINSTANCE.getBasicFeature_Type();
+        return owner instanceof BasicFeature ? MdClassPackage.eINSTANCE.getBasicFeature_Type() : null;
     }
 
     /**
@@ -5393,6 +5950,93 @@ public class EdtMetadataService {
             TypeItem item = findMatchingTypeItem(existingType, queries);
             if (item != null) {
                 return item;
+            }
+        }
+        return null;
+    }
+
+    private TypeItem resolveTypeItemFromConfigurationTypeDescriptions(Configuration configuration, String typeString) {
+        if (configuration == null || typeString == null || typeString.isBlank()) {
+            return null;
+        }
+        Set<String> queries = expandTypeQueries(typeString);
+        if (queries.isEmpty()) {
+            return null;
+        }
+        return resolveTypeItemFromObjectTree(configuration, queries);
+    }
+
+    private TypeItem resolveTypeItemFromConfigurationTypeProvider(Configuration configuration, String typeString) {
+        if (configuration == null || typeString == null || typeString.isBlank()) {
+            return null;
+        }
+        TreeIterator<EObject> iterator = configuration.eAllContents();
+        while (iterator.hasNext()) {
+            EObject node = iterator.next();
+            if (resolveTypeReference(node) == null) {
+                continue;
+            }
+            TypeItem item = resolveTypeItemFromTypeProvider(node, configuration, typeString);
+            if (item != null) {
+                return item;
+            }
+        }
+        return null;
+    }
+
+    private TypeItem resolveTypeItemFromMetadataObject(Configuration configuration, String typeString) {
+        if (configuration == null || typeString == null || typeString.isBlank()) {
+            return null;
+        }
+        String normalized = typeString.trim();
+        if (!normalized.regionMatches(true, 0, "DefinedType.", 0, "DefinedType.".length())) { //$NON-NLS-1$ //$NON-NLS-2$
+            return null;
+        }
+        MdObject object = resolveByFqn(configuration, normalized);
+        if (!(object instanceof DefinedType definedType)) {
+            return null;
+        }
+        Object producedTypes = getStructuralValue(definedType, "producedTypes"); //$NON-NLS-1$
+        if (!(producedTypes instanceof EObject producedTypesObject)) {
+            return null;
+        }
+        Object containerType = getStructuralValue(producedTypesObject, "containerType"); //$NON-NLS-1$
+        if (!(containerType instanceof EObject containerTypeObject)) {
+            return null;
+        }
+        Object typeSet = getStructuralValue(containerTypeObject, "typeSet"); //$NON-NLS-1$
+        return typeSet instanceof TypeItem typeItem ? typeItem : null;
+    }
+
+    private Object getStructuralValue(EObject object, String featureName) {
+        if (object == null || featureName == null || featureName.isBlank()) {
+            return null;
+        }
+        EStructuralFeature feature = resolveStructuralFeatureIgnoreCase(object, featureName);
+        if (feature == null) {
+            return null;
+        }
+        return object.eGet(feature);
+    }
+
+    private TypeItem resolveTypeItemFromObjectTree(EObject root, Set<String> queries) {
+        if (root == null || queries == null || queries.isEmpty()) {
+            return null;
+        }
+        if (root instanceof TypeDescription rootTypeDescription) {
+            TypeItem item = findMatchingTypeItem(rootTypeDescription, queries);
+            if (item != null) {
+                return item;
+            }
+        }
+        TreeIterator<EObject> iterator = root.eAllContents();
+        while (iterator.hasNext()) {
+            EObject node = iterator.next();
+            if (node instanceof TypeDescription typeDescription) {
+                TypeItem item = findMatchingTypeItem(typeDescription, queries);
+                if (item != null) {
+                    return item;
+                }
             }
         }
         return null;
@@ -5618,26 +6262,21 @@ public class EdtMetadataService {
         Map<String, Object> setMap = extractSetMap(changes);
         if (setMap != null) {
             if (hasMapKeyIgnoreCase(setMap, "type")) { //$NON-NLS-1$
-                String typeStr = normalizeTypeLookupQuery(getMapValueIgnoreCase(setMap, "type")); //$NON-NLS-1$
-                if (typeStr != null && !typeStr.isBlank()) {
-                    typeStrings.add(typeStr);
-                }
+                addNormalizedTypeQueries(typeStrings, getMapValueIgnoreCase(setMap, "type")); //$NON-NLS-1$
             }
             // Also scan set values that are Maps containing "type"
             // (auto-redirect case: {"set":{"AttrName":{"type":"CatalogRef.Foo"}}})
             for (Object val : setMap.values()) {
                 if (val instanceof Map<?, ?> nestedMap) {
-                    String ts = normalizeTypeLookupQuery(getMapValueIgnoreCase((Map<String, Object>) nestedMap, "type")); //$NON-NLS-1$
-                    if (ts != null && !ts.isBlank()) {
-                        typeStrings.add(ts);
-                    }
+                    addNormalizedTypeQueries(
+                            typeStrings,
+                            getMapValueIgnoreCase((Map<String, Object>) nestedMap, "type")); //$NON-NLS-1$
                 } else if (val instanceof List<?> list) {
                     for (Object item : list) {
                         if (item instanceof Map<?, ?> nestedItemMap) {
-                            String ts = normalizeTypeLookupQuery(getMapValueIgnoreCase((Map<String, Object>) nestedItemMap, "type")); //$NON-NLS-1$
-                            if (ts != null && !ts.isBlank()) {
-                                typeStrings.add(ts);
-                            }
+                            addNormalizedTypeQueries(
+                                    typeStrings,
+                                    getMapValueIgnoreCase((Map<String, Object>) nestedItemMap, "type")); //$NON-NLS-1$
                         }
                     }
                 }
@@ -5648,31 +6287,131 @@ public class EdtMetadataService {
         for (Map<String, Object> op : childOps) {
             Object setObj = getMapValueIgnoreCase(op, "set"); //$NON-NLS-1$
             if (setObj instanceof Map<?, ?> childSet) {
-                String ts = normalizeTypeLookupQuery(getMapValueIgnoreCase((Map<String, Object>) childSet, "type")); //$NON-NLS-1$
-                if (ts != null && !ts.isBlank()) {
-                    typeStrings.add(ts);
-                }
+                addNormalizedTypeQueries(
+                        typeStrings,
+                        getMapValueIgnoreCase((Map<String, Object>) childSet, "type")); //$NON-NLS-1$
             }
             // shorthand support in children_ops:
             // 1) {op:"update", child_fqn:"...", type:"String.50"}
             // 2) {op:"update", child_fqn:"...", properties:{type:{...}}}
-            String opType = normalizeTypeLookupQuery(getMapValueIgnoreCase(op, "type")); //$NON-NLS-1$
-            if (opType != null && !opType.isBlank()) {
-                typeStrings.add(opType);
-            }
+            addNormalizedTypeQueries(typeStrings, getMapValueIgnoreCase(op, "type")); //$NON-NLS-1$
             Object propertiesObj = getMapValueIgnoreCase(op, "properties"); //$NON-NLS-1$
             if (propertiesObj instanceof Map<?, ?> propertiesMap) {
-                String propsType = normalizeTypeLookupQuery(getMapValueIgnoreCase((Map<String, Object>) propertiesMap, "type")); //$NON-NLS-1$
-                if (propsType != null && !propsType.isBlank()) {
-                    typeStrings.add(propsType);
-                }
+                addNormalizedTypeQueries(
+                        typeStrings,
+                        getMapValueIgnoreCase((Map<String, Object>) propertiesMap, "type")); //$NON-NLS-1$
             }
             Object changesObj = op.get("changes"); //$NON-NLS-1$
             if (changesObj instanceof Map<?, ?> nestedChanges) {
                 typeStrings.addAll(collectTypeStrings((Map<String, Object>) nestedChanges));
             }
         }
+        for (Map<String, Object> targetOp : asListOfMaps(changes.get("target_ops"))) { //$NON-NLS-1$
+            Object nestedChangesObj = getMapValueIgnoreCase(targetOp, "changes"); //$NON-NLS-1$
+            if (nestedChangesObj instanceof Map<?, ?> nestedChanges) {
+                typeStrings.addAll(collectTypeStrings((Map<String, Object>) nestedChanges));
+            }
+            Object setObj = getMapValueIgnoreCase(targetOp, "set"); //$NON-NLS-1$
+            if (setObj instanceof Map<?, ?> targetSet) {
+                addNormalizedTypeQueries(
+                        typeStrings,
+                        getMapValueIgnoreCase((Map<String, Object>) targetSet, "type")); //$NON-NLS-1$
+            }
+            Object childOpsObj = getMapValueIgnoreCase(targetOp, "children_ops"); //$NON-NLS-1$
+            if (childOpsObj instanceof List<?>) {
+                typeStrings.addAll(collectTypeStrings(Map.of("children_ops", childOpsObj))); //$NON-NLS-1$
+            }
+        }
         return typeStrings;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void addNormalizedTypeQueries(Set<String> typeStrings, Object value) {
+        if (typeStrings == null) {
+            return;
+        }
+        for (String typeQuery : normalizeTypeLookupQueries(value)) {
+            if (typeQuery != null && !typeQuery.isBlank()) {
+                typeStrings.add(typeQuery);
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<String> normalizeTypeLookupQueries(Object value) {
+        if (value == null) {
+            return List.of();
+        }
+        if (value instanceof List<?> list) {
+            List<String> result = new ArrayList<>();
+            for (Object item : list) {
+                result.addAll(normalizeTypeLookupQueries(item));
+            }
+            return result;
+        }
+        if (value instanceof Map<?, ?> map) {
+            Object nestedType = getMapValueIgnoreCase((Map<String, Object>) map, "type"); //$NON-NLS-1$
+            if (nestedType != null && nestedType != value) {
+                return normalizeTypeLookupQueries(nestedType);
+            }
+            Object types = getMapValueIgnoreCase((Map<String, Object>) map, "types"); //$NON-NLS-1$
+            if (types != null && types != value) {
+                return normalizeTypeLookupQueries(types);
+            }
+        }
+        String normalized = normalizeTypeLookupQuery(value);
+        return normalized == null || normalized.isBlank()
+                ? List.of()
+                : List.of(normalized);
+    }
+
+    private List<TypeSpec> normalizeTypeSpecs(Object value) {
+        List<Object> carriers = extractTypeSpecCarriers(value);
+        if (carriers.isEmpty()) {
+            throw new MetadataOperationException(
+                    MetadataOperationCode.INVALID_PROPERTY_VALUE,
+                    "Type query is empty or invalid: " + value, false); //$NON-NLS-1$
+        }
+        List<TypeSpec> specs = new ArrayList<>();
+        for (Object carrier : carriers) {
+            specs.add(normalizeTypeSpec(carrier));
+        }
+        return specs;
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Object> extractTypeSpecCarriers(Object value) {
+        if (value == null) {
+            return List.of();
+        }
+        if (value instanceof List<?> list) {
+            List<Object> result = new ArrayList<>();
+            for (Object item : list) {
+                result.addAll(extractTypeSpecCarriers(item));
+            }
+            return result;
+        }
+        if (value instanceof Map<?, ?> map) {
+            Map<String, Object> typedMap = (Map<String, Object>) map;
+            Object nestedType = getMapValueIgnoreCase(typedMap, "type"); //$NON-NLS-1$
+            if (nestedType instanceof List<?> || hasTypesList(nestedType)) {
+                return extractTypeSpecCarriers(nestedType);
+            }
+            Object types = getMapValueIgnoreCase(typedMap, "types"); //$NON-NLS-1$
+            if (types != null && types != value) {
+                return extractTypeSpecCarriers(types);
+            }
+        }
+        return List.of(value);
+    }
+
+    @SuppressWarnings("unchecked")
+    private boolean hasTypesList(Object value) {
+        if (!(value instanceof Map<?, ?> map)) {
+            return false;
+        }
+        Object types = getMapValueIgnoreCase((Map<String, Object>) map, "types"); //$NON-NLS-1$
+        return types instanceof List<?>;
     }
 
     @SuppressWarnings("unchecked")
@@ -6079,6 +6818,33 @@ public class EdtMetadataService {
         return canonicalSimpleTypeName(typeString) != null;
     }
 
+    private boolean isQualifiedTypeQuery(String typeString) {
+        if (typeString == null || typeString.isBlank()) {
+            return false;
+        }
+        String base = typeString.trim();
+        int openParen = base.indexOf('(');
+        if (openParen > 0) {
+            base = base.substring(0, openParen).trim();
+        }
+        return base.contains("."); //$NON-NLS-1$
+    }
+
+    private boolean isGenericReferenceTypeQuery(String typeString) {
+        if (typeString == null || typeString.isBlank()) {
+            return false;
+        }
+        String base = typeString.trim();
+        int openParen = base.indexOf('(');
+        if (openParen > 0) {
+            base = base.substring(0, openParen).trim();
+        }
+        if (base.contains(".")) { //$NON-NLS-1$
+            return false;
+        }
+        return toRefPrefix(base) != null;
+    }
+
     private String canonicalSimpleTypeName(String typeString) {
         if (typeString == null || typeString.isBlank()) {
             return null;
@@ -6109,12 +6875,15 @@ public class EdtMetadataService {
             Map<String, Object> properties,
             IBmPlatformTransaction transaction,
             String opId,
-            String targetFqn
+            String targetFqn,
+            Map<String, TypeItem> preResolvedTypes
     ) {
         if (target == null || properties == null || properties.isEmpty()) {
             return;
         }
-        Map<String, TypeItem> preResolvedTypes = new HashMap<>();
+        Map<String, TypeItem> effectivePreResolvedTypes = preResolvedTypes == null
+                ? new HashMap<>()
+                : preResolvedTypes;
         List<String> applied = new ArrayList<>();
         for (Map.Entry<String, Object> entry : properties.entrySet()) {
             String rawKey = entry.getKey();
@@ -6127,7 +6896,7 @@ public class EdtMetadataService {
                         "Property '" + rawKey + "' is managed by dedicated create_metadata arguments", false); //$NON-NLS-1$ //$NON-NLS-2$
             }
             String resolvedField = resolveTopLevelPropertyField(target, kind, rawKey);
-            setFeatureValue(configuration, target, resolvedField, entry.getValue(), transaction, preResolvedTypes);
+            setFeatureValue(configuration, target, resolvedField, entry.getValue(), transaction, effectivePreResolvedTypes);
             applied.add(rawKey + "->" + resolvedField); //$NON-NLS-1$
         }
         if (!applied.isEmpty()) {
@@ -7886,6 +8655,47 @@ public class EdtMetadataService {
             throw new MetadataOperationException(
                     MetadataOperationCode.EDT_TRANSACTION_FAILED,
                     "Form artifacts still exist after delete: " + formFolderPath, true); //$NON-NLS-1$
+        }
+    }
+
+    private Configuration resolveBaseConfigurationForExtensionProject(IProject project) {
+        IProject baseProject = resolveBaseProjectForExtensionProject(project);
+        return resolveConfigurationOrNull(baseProject);
+    }
+
+    private IProject resolveBaseProjectForExtensionProject(IProject project) {
+        if (project == null) {
+            return null;
+        }
+        try {
+            IV8Project v8Project = gateway.getV8ProjectManager().getProject(project);
+            if (!(v8Project instanceof IExtensionProject extensionProject)) {
+                return null;
+            }
+            IProject parentProject = extensionProject.getParentProject();
+            if (parentProject == null || !parentProject.exists()) {
+                return null;
+            }
+            return parentProject;
+        } catch (RuntimeException e) {
+            LOG.debug("Cannot resolve base project for extension project=%s: %s", //$NON-NLS-1$
+                    project.getName(),
+                    e.getMessage());
+            return null;
+        }
+    }
+
+    private Configuration resolveConfigurationOrNull(IProject project) {
+        if (project == null) {
+            return null;
+        }
+        try {
+            return gateway.getConfigurationProvider().getConfiguration(project);
+        } catch (RuntimeException e) {
+            LOG.debug("Cannot resolve configuration for project=%s: %s", //$NON-NLS-1$
+                    project.getName(),
+                    e.getMessage());
+            return null;
         }
     }
 
